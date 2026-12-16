@@ -1,0 +1,105 @@
+use std::fmt::Display;
+
+use rocket::tokio::task::spawn_blocking;
+use sqlx::PgPool;
+
+use super::password;
+use super::token::{self, JwtKeys};
+use crate::models::user::User;
+
+pub enum AuthError {
+    InvalidInput(&'static str),
+    AccountExists,
+    InvalidCredentials,
+    Internal(String),
+}
+
+fn internal(e: impl Display) -> AuthError {
+    AuthError::Internal(e.to_string())
+}
+
+pub struct IssuedToken {
+    pub token: String,
+    pub expires_in: u64,
+}
+
+pub struct AuthService {
+    pool: PgPool,
+    keys: JwtKeys,
+    dummy_hash: String,
+}
+
+impl AuthService {
+    pub fn new(pool: PgPool, jwt_secret: &str) -> Self {
+        Self {
+            pool,
+            keys: JwtKeys::new(jwt_secret),
+            dummy_hash: password::hash("dummy").expect("failed to hash password"),
+        }
+    }
+
+    /// 建立帳號並回傳帳號名稱。
+    pub async fn register(&self, account: String, password: String) -> Result<String, AuthError> {
+        if !valid_account(&account) {
+            return Err(AuthError::InvalidInput(
+                "username must be 1-255 characters without whitespace",
+            ));
+        }
+        if !(8..=128).contains(&password.chars().count()) {
+            return Err(AuthError::InvalidInput("password must be 8-128 characters"));
+        }
+
+        let hash = spawn_blocking(move || password::hash(&password))
+            .await
+            .map_err(internal)?
+            .map_err(internal)?;
+        let user = User {
+            account,
+            password: hash,
+        };
+        if user.insert(&self.pool).await.map_err(internal)? {
+            Ok(user.account)
+        } else {
+            Err(AuthError::AccountExists)
+        }
+    }
+
+    pub async fn login(&self, account: &str, password: String) -> Result<IssuedToken, AuthError> {
+        let user = if valid_account(account) {
+            User::find_active(&self.pool, account)
+                .await
+                .map_err(internal)?
+        } else {
+            None
+        };
+
+        // 帳號不存在時仍驗證一次假雜湊，避免從回應時間推測帳號是否存在。
+        let hash = user
+            .as_ref()
+            .map_or(&self.dummy_hash, |u| &u.password)
+            .clone();
+        let matches = spawn_blocking(move || password::verify(&hash, &password))
+            .await
+            .map_err(internal)?;
+
+        match user {
+            Some(user) if matches => Ok(IssuedToken {
+                token: self.keys.issue(&user.account).map_err(internal)?,
+                expires_in: token::TTL_SECS,
+            }),
+            _ => Err(AuthError::InvalidCredentials),
+        }
+    }
+
+    /// 驗證 token 並回傳帳號。
+    pub fn authenticate(&self, token: &str) -> Option<String> {
+        self.keys.verify(token)
+    }
+}
+
+/// 對應 `users.account varchar(255)`；控制字元（含 PostgreSQL 不接受的 NUL）一律拒絕。
+fn valid_account(account: &str) -> bool {
+    !account.is_empty()
+        && account.chars().count() <= 255
+        && !account.chars().any(|c| c.is_whitespace() || c.is_control())
+}

@@ -1,0 +1,5 @@
+//! Controller：接收 HTTP 請求、呼叫 Service，再以 View 回應。
+
+pub mod auth_controller;
+mod auth_guard;
+pub mod error_controller;
