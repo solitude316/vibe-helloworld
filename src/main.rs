@@ -11,6 +11,7 @@ mod views;
 use controllers::{auth_controller, error_controller};
 use rocket::{Build, Rocket};
 use services::auth_service::AuthService;
+use services::token;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 
@@ -36,14 +37,16 @@ async fn rocket() -> Rocket<Build> {
 }
 
 fn configure(rocket: Rocket<Build>, pool: PgPool) -> Rocket<Build> {
-    let secret: String = rocket
+    let hex_key: String = rocket
         .figment()
-        .extract_inner("jwt_secret")
-        .expect("請設定 ROCKET_JWT_SECRET");
-    assert!(secret.len() >= 32, "jwt_secret 至少需要 32 bytes");
+        .extract_inner("jwe_key")
+        .expect("請設定 ROCKET_JWE_KEY");
+    let mut key = [0; token::KEY_LEN];
+    hex::decode_to_slice(&hex_key, &mut key)
+        .expect("ROCKET_JWE_KEY 必須是 64 個十六進位字元（openssl rand -hex 32）");
 
     rocket
-        .manage(AuthService::new(pool, &secret))
+        .manage(AuthService::new(pool, &key))
         .mount("/api", auth_controller::routes())
         .register("/", error_controller::catchers())
 }

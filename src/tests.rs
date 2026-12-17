@@ -25,8 +25,7 @@ async fn test_pool() -> PgPool {
 
 async fn client() -> (Client, PgPool) {
     let pool = test_pool().await;
-    let figment =
-        rocket::Config::figment().merge(("jwt_secret", "test-secret-test-secret-test-secret"));
+    let figment = rocket::Config::figment().merge(("jwe_key", "ab".repeat(32)));
     let rocket = super::configure(rocket::custom(figment), pool.clone());
     (Client::tracked(rocket).await.unwrap(), pool)
 }

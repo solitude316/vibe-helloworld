@@ -6,6 +6,7 @@ edition = "2021"
 [dependencies]
 argon2 = { version = "0.5", features = ["std"] }
 dotenvy = "0.15"
-jsonwebtoken = "9.3"
+hex = "0.4"
+josekit = "0.11"
 rocket = { version = "0.5.1", features = ["json"] }
 sqlx = { version = "0.9", default-features = false, features = ["macros", "migrate", "postgres", "runtime-tokio"] }

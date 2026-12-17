@@ -4,7 +4,7 @@ use rocket::tokio::task::spawn_blocking;
 use sqlx::PgPool;
 
 use super::password;
-use super::token::{self, JwtKeys};
+use super::token::{self, TokenCipher};
 use crate::models::user::User;
 
 pub enum AuthError {
@@ -25,15 +25,15 @@ pub struct IssuedToken {
 
 pub struct AuthService {
     pool: PgPool,
-    keys: JwtKeys,
+    tokens: TokenCipher,
     dummy_hash: String,
 }
 
 impl AuthService {
-    pub fn new(pool: PgPool, jwt_secret: &str) -> Self {
+    pub fn new(pool: PgPool, jwe_key: &[u8; token::KEY_LEN]) -> Self {
         Self {
             pool,
-            keys: JwtKeys::new(jwt_secret),
+            tokens: TokenCipher::new(jwe_key).expect("failed to initialize JWE"),
             dummy_hash: password::hash("dummy").expect("failed to hash password"),
         }
     }
@@ -84,7 +84,7 @@ impl AuthService {
 
         match user {
             Some(user) if matches => Ok(IssuedToken {
-                token: self.keys.issue(&user.account).map_err(internal)?,
+                token: self.tokens.issue(&user.account).map_err(internal)?,
                 expires_in: token::TTL_SECS,
             }),
             _ => Err(AuthError::InvalidCredentials),
@@ -93,7 +93,7 @@ impl AuthService {
 
     /// 驗證 token 並回傳帳號。
     pub fn authenticate(&self, token: &str) -> Option<String> {
-        self.keys.verify(token)
+        self.tokens.verify(token)
     }
 }
 

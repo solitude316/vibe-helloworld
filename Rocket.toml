@@ -1,4 +1,0 @@
-# 僅供本機開發使用。release 模式不會讀取此值，必須以環境變數 ROCKET_JWT_SECRET 提供。
-# 資料庫連線字串一律由 ROCKET_DATABASE_URL 提供（可放在 .env，參考 .env.example）。
-[debug]
-jwt_secret = "dev-only-secret-do-not-use-in-production"

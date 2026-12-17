@@ -2,4 +2,4 @@
 
 pub mod auth_service;
 mod password;
-mod token;
+pub mod token;
