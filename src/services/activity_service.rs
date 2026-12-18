@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use rocket::serde::json::Value;
 use rocket::tokio;
-use sqlx::PgPool;
+use sea_orm::DatabaseConnection;
 use uuid::Uuid;
 
 use crate::models::activity_log::{self, NewActivityLog};
@@ -55,28 +55,28 @@ impl<'a> Activity<'a> {
 /// 記錄使用者的行為到 `user_activity_logs`。
 #[derive(Clone)]
 pub struct ActivityService {
-    pool: PgPool,
+    db: DatabaseConnection,
 }
 
 impl ActivityService {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+    pub fn new(db: DatabaseConnection) -> Self {
+        Self { db }
     }
 
     /// 寫入一筆紀錄。紀錄屬於輔助資料，失敗時只寫入伺服器 log，不影響呼叫端的流程。
     pub async fn record(&self, client: &ClientInfo, activity: Activity<'_>) {
         let log = NewActivityLog {
             user_id: activity.user_id,
-            action: activity.action,
+            action: activity.action.to_owned(),
             status: activity.status.as_str(),
-            target_type: activity.target_type,
-            target_id: activity.target_id,
+            target_type: activity.target_type.map(str::to_owned),
+            target_id: activity.target_id.map(str::to_owned),
             ip_address: client.ip_address,
-            user_agent: client.user_agent.as_deref(),
-            request_id: Some(&client.request_id),
-            metadata: activity.metadata.as_ref(),
+            user_agent: client.user_agent.clone(),
+            request_id: Some(client.request_id.clone()),
+            metadata: activity.metadata,
         };
-        if let Err(e) = log.insert(&self.pool).await {
+        if let Err(e) = activity_log::insert(&self.db, log).await {
             error!(
                 "failed to record activity {} (request {}): {e}",
                 activity.action, client.request_id
@@ -84,8 +84,8 @@ impl ActivityService {
         }
     }
 
-    pub async fn ensure_partitions(&self) -> sqlx::Result<()> {
-        activity_log::ensure_partitions(&self.pool).await
+    pub async fn ensure_partitions(&self) -> Result<(), sea_orm::DbErr> {
+        activity_log::ensure_partitions(&self.db).await
     }
 
     /// 每天檢查一次，讓分割區一直維持到未來 3 個月。

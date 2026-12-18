@@ -2,12 +2,12 @@ use std::fmt::Display;
 
 use rocket::serde::json::json;
 use rocket::tokio::task::spawn_blocking;
-use sqlx::PgPool;
+use sea_orm::DatabaseConnection;
 
 use super::activity_service::{Activity, ActivityService, ActivityStatus, ClientInfo};
 use super::password;
 use super::token::{self, TokenCipher};
-use crate::models::user::User;
+use crate::models::user;
 
 pub enum AuthError {
     InvalidInput(&'static str),
@@ -26,16 +26,20 @@ pub struct IssuedToken {
 }
 
 pub struct AuthService {
-    pool: PgPool,
+    db: DatabaseConnection,
     tokens: TokenCipher,
     activity: ActivityService,
     dummy_hash: String,
 }
 
 impl AuthService {
-    pub fn new(pool: PgPool, jwe_key: &[u8; token::KEY_LEN], activity: ActivityService) -> Self {
+    pub fn new(
+        db: DatabaseConnection,
+        jwe_key: &[u8; token::KEY_LEN],
+        activity: ActivityService,
+    ) -> Self {
         Self {
-            pool,
+            db,
             activity,
             tokens: TokenCipher::new(jwe_key).expect("failed to initialize JWE"),
             dummy_hash: password::hash("dummy").expect("failed to hash password"),
@@ -57,7 +61,7 @@ impl AuthService {
             .await
             .map_err(internal)?
             .map_err(internal)?;
-        if User::create(&self.pool, &account, &hash)
+        if user::create(&self.db, &account, &hash)
             .await
             .map_err(internal)?
         {
@@ -75,7 +79,7 @@ impl AuthService {
     ) -> Result<IssuedToken, AuthError> {
         let valid = valid_account(account);
         let user = if valid {
-            User::find_by_account(&self.pool, account)
+            user::find_by_account(&self.db, account)
                 .await
                 .map_err(internal)?
         } else {

@@ -9,5 +9,6 @@ dotenvy = "0.15"
 hex = "0.4"
 josekit = "0.11"
 rocket = { version = "0.5.1", features = ["json"] }
+sea-orm = { version = "2.0.4", default-features = false, features = ["sqlx-postgres", "runtime-tokio", "macros", "with-json", "with-uuid", "with-chrono", "with-ipnetwork"] }
 sqlx = { version = "0.9", default-features = false, features = ["macros", "migrate", "postgres", "runtime-tokio", "uuid"] }
 uuid = { version = "1", features = ["v4"] }

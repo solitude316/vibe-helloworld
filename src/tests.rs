@@ -20,7 +20,7 @@ async fn test_pool() -> PgPool {
         .await
         .unwrap();
     super::MIGRATOR.run(&pool).await.unwrap();
-    crate::models::activity_log::ensure_partitions(&pool)
+    crate::models::activity_log::ensure_partitions(&super::connect(pool.clone()))
         .await
         .unwrap();
     pool
@@ -281,7 +281,7 @@ async fn login_still_works_when_logging_fails() {
 #[rocket::async_test]
 async fn ensure_partitions_is_idempotent() {
     let pool = test_pool().await;
-    crate::models::activity_log::ensure_partitions(&pool)
+    crate::models::activity_log::ensure_partitions(&super::connect(pool.clone()))
         .await
         .unwrap();
     let partitions: Vec<String> = sqlx::query_scalar(
