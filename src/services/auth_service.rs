@@ -1,8 +1,10 @@
 use std::fmt::Display;
 
+use rocket::serde::json::json;
 use rocket::tokio::task::spawn_blocking;
 use sqlx::PgPool;
 
+use super::activity_service::{Activity, ActivityService, ActivityStatus, ClientInfo};
 use super::password;
 use super::token::{self, TokenCipher};
 use crate::models::user::User;
@@ -26,13 +28,15 @@ pub struct IssuedToken {
 pub struct AuthService {
     pool: PgPool,
     tokens: TokenCipher,
+    activity: ActivityService,
     dummy_hash: String,
 }
 
 impl AuthService {
-    pub fn new(pool: PgPool, jwe_key: &[u8; token::KEY_LEN]) -> Self {
+    pub fn new(pool: PgPool, jwe_key: &[u8; token::KEY_LEN], activity: ActivityService) -> Self {
         Self {
             pool,
+            activity,
             tokens: TokenCipher::new(jwe_key).expect("failed to initialize JWE"),
             dummy_hash: password::hash("dummy").expect("failed to hash password"),
         }
@@ -53,20 +57,25 @@ impl AuthService {
             .await
             .map_err(internal)?
             .map_err(internal)?;
-        let user = User {
-            account,
-            password: hash,
-        };
-        if user.insert(&self.pool).await.map_err(internal)? {
-            Ok(user.account)
+        if User::create(&self.pool, &account, &hash)
+            .await
+            .map_err(internal)?
+        {
+            Ok(account)
         } else {
             Err(AuthError::AccountExists)
         }
     }
 
-    pub async fn login(&self, account: &str, password: String) -> Result<IssuedToken, AuthError> {
-        let user = if valid_account(account) {
-            User::find_active(&self.pool, account)
+    pub async fn login(
+        &self,
+        account: &str,
+        password: String,
+        client: &ClientInfo,
+    ) -> Result<IssuedToken, AuthError> {
+        let valid = valid_account(account);
+        let user = if valid {
+            User::find_by_account(&self.pool, account)
                 .await
                 .map_err(internal)?
         } else {
@@ -82,8 +91,36 @@ impl AuthService {
             .await
             .map_err(internal)?;
 
+        // 失敗原因只寫入紀錄；回應一律是 InvalidCredentials。
+        let failure = match &user {
+            _ if !valid => Some("invalid_account"),
+            None => Some("account_not_found"),
+            Some(user) if !user.is_active() => Some("account_inactive"),
+            Some(_) if !matches => Some("wrong_password"),
+            Some(_) => None,
+        };
+
+        let mut activity = Activity::new(
+            "login",
+            if failure.is_some() {
+                ActivityStatus::Failed
+            } else {
+                ActivityStatus::Success
+            },
+        );
+        activity.user_id = user.as_ref().map(|u| u.id);
+        if let Some(reason) = failure {
+            // 格式不合法的帳號（可能含 NUL 等字元）不寫入，以免紀錄寫入失敗。
+            activity.metadata = Some(if valid {
+                json!({ "reason": reason, "account": account })
+            } else {
+                json!({ "reason": reason })
+            });
+        }
+        self.activity.record(client, activity).await;
+
         match user {
-            Some(user) if matches => Ok(IssuedToken {
+            Some(user) if failure.is_none() => Ok(IssuedToken {
                 token: self.tokens.issue(&user.account).map_err(internal)?,
                 expires_in: token::TTL_SECS,
             }),

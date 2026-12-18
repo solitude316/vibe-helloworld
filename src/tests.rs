@@ -20,6 +20,9 @@ async fn test_pool() -> PgPool {
         .await
         .unwrap();
     super::MIGRATOR.run(&pool).await.unwrap();
+    crate::models::activity_log::ensure_partitions(&pool)
+        .await
+        .unwrap();
     pool
 }
 
@@ -119,4 +122,175 @@ async fn me_requires_valid_token() {
         .dispatch()
         .await;
     assert_eq!(res.status(), Status::Unauthorized);
+}
+
+async fn login_from(client: &Client, username: &str, password: &str) -> Status {
+    client
+        .post("/api/login")
+        .header(ContentType::JSON)
+        .header(Header::new("User-Agent", "test-agent/1.0"))
+        .header(Header::new("X-Request-Id", format!("req-{username}")))
+        .remote("192.0.2.10:5555".parse().unwrap())
+        .body(json!({ "username": username, "password": password }).to_string())
+        .dispatch()
+        .await
+        .status()
+}
+
+#[derive(sqlx::FromRow, Debug)]
+struct LogRow {
+    user_id: Option<uuid::Uuid>,
+    action: String,
+    status: String,
+    ip_address: Option<String>,
+    user_agent: Option<String>,
+    request_id: Option<String>,
+    metadata: Option<String>,
+    partition: String,
+}
+
+async fn logs(pool: &PgPool) -> Vec<LogRow> {
+    sqlx::query_as(
+        "SELECT user_id, action, status, host(ip_address) AS ip_address, user_agent,
+                request_id, metadata::text AS metadata, tableoid::regclass::text AS partition
+         FROM user_activity_logs ORDER BY id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+async fn user_id(pool: &PgPool, account: &str) -> uuid::Uuid {
+    sqlx::query_scalar("SELECT id FROM users WHERE account = $1")
+        .bind(account)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[rocket::async_test]
+async fn successful_login_is_recorded() {
+    let (client, pool) = client().await;
+    post(&client, "register", "alice", "correct-password").await;
+    assert_eq!(
+        login_from(&client, "alice", "correct-password").await,
+        Status::Ok
+    );
+
+    let rows = logs(&pool).await;
+    assert_eq!(rows.len(), 1, "register is not recorded");
+    let row = &rows[0];
+    assert_eq!(row.user_id, Some(user_id(&pool, "alice").await));
+    assert_eq!(
+        (row.action.as_str(), row.status.as_str()),
+        ("login", "success")
+    );
+    assert_eq!(row.ip_address.as_deref(), Some("192.0.2.10"));
+    assert_eq!(row.user_agent.as_deref(), Some("test-agent/1.0"));
+    assert_eq!(row.request_id.as_deref(), Some("req-alice"));
+    assert_eq!(row.metadata, None);
+    // 寫入當月的分割區，而不是 DEFAULT。
+    assert!(
+        row.partition.starts_with("user_activity_logs_2"),
+        "{}",
+        row.partition
+    );
+}
+
+#[rocket::async_test]
+async fn failed_logins_are_recorded_with_reason() {
+    let (client, pool) = client().await;
+    post(&client, "register", "alice", "correct-password").await;
+    post(&client, "register", "carol", "correct-password").await;
+    sqlx::query("UPDATE users SET status = 'disabled' WHERE account = 'carol'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    for (username, password) in [
+        ("alice", "wrong-password"),
+        ("bob", "whatever"),
+        ("carol", "correct-password"),
+        ("a\0b", "whatever"),
+    ] {
+        assert_eq!(
+            login_from(&client, username, password).await,
+            Status::Unauthorized
+        );
+    }
+
+    let alice = user_id(&pool, "alice").await;
+    let carol = user_id(&pool, "carol").await;
+    let rows = logs(&pool).await;
+    let actual: Vec<_> = rows
+        .iter()
+        .map(|r| {
+            let metadata: Value =
+                rocket::serde::json::from_str(r.metadata.as_deref().unwrap()).unwrap();
+            (r.status.as_str(), r.user_id, metadata)
+        })
+        .collect();
+    assert_eq!(
+        actual,
+        [
+            (
+                "failed",
+                Some(alice),
+                json!({ "reason": "wrong_password", "account": "alice" })
+            ),
+            (
+                "failed",
+                None,
+                json!({ "reason": "account_not_found", "account": "bob" })
+            ),
+            (
+                "failed",
+                Some(carol),
+                json!({ "reason": "account_inactive", "account": "carol" })
+            ),
+            ("failed", None, json!({ "reason": "invalid_account" })),
+        ]
+    );
+    // 沒有 X-Request-Id 時自動產生 UUID。
+    let res = client
+        .post("/api/login")
+        .header(ContentType::JSON)
+        .body(json!({ "username": "bob", "password": "x" }).to_string())
+        .dispatch()
+        .await;
+    assert_eq!(res.status(), Status::Unauthorized);
+    let last = logs(&pool).await.pop().unwrap();
+    assert!(uuid::Uuid::parse_str(last.request_id.as_deref().unwrap()).is_ok());
+    assert_eq!(last.ip_address, None);
+}
+
+#[rocket::async_test]
+async fn login_still_works_when_logging_fails() {
+    let (client, pool) = client().await;
+    post(&client, "register", "alice", "correct-password").await;
+    sqlx::query("DROP TABLE user_activity_logs")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        login_from(&client, "alice", "correct-password").await,
+        Status::Ok
+    );
+}
+
+#[rocket::async_test]
+async fn ensure_partitions_is_idempotent() {
+    let pool = test_pool().await;
+    crate::models::activity_log::ensure_partitions(&pool)
+        .await
+        .unwrap();
+    let partitions: Vec<String> = sqlx::query_scalar(
+        "SELECT c.relname::text FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
+         WHERE i.inhparent = 'user_activity_logs'::regclass ORDER BY 1",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(partitions.len(), 5, "{partitions:?}");
+    assert_eq!(partitions.last().unwrap(), "user_activity_logs_default");
 }

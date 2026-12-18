@@ -5,6 +5,7 @@ use rocket::{Route, State};
 
 use super::auth_guard::AuthUser;
 use super::error_controller::{from_auth_error, ApiError};
+use crate::services::activity_service::ClientInfo;
 use crate::services::auth_service::AuthService;
 use crate::views::auth_view::{TokenView, UserView};
 
@@ -31,11 +32,12 @@ async fn register(
 #[post("/login", data = "<body>")]
 async fn login(
     body: Json<Credentials>,
+    client: ClientInfo,
     service: &State<AuthService>,
 ) -> Result<Json<TokenView>, ApiError> {
     let Credentials { username, password } = body.into_inner();
     let issued = service
-        .login(&username, password)
+        .login(&username, password, &client)
         .await
         .map_err(from_auth_error)?;
     Ok(Json(issued.into()))

@@ -9,4 +9,5 @@ dotenvy = "0.15"
 hex = "0.4"
 josekit = "0.11"
 rocket = { version = "0.5.1", features = ["json"] }
-sqlx = { version = "0.9", default-features = false, features = ["macros", "migrate", "postgres", "runtime-tokio"] }
+sqlx = { version = "0.9", default-features = false, features = ["macros", "migrate", "postgres", "runtime-tokio", "uuid"] }
+uuid = { version = "1", features = ["v4"] }
