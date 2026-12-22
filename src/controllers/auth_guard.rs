@@ -1,6 +1,7 @@
 use rocket::http::Status;
 use rocket::request::{FromRequest, Outcome, Request};
 
+use super::client_info::request_id;
 use crate::services::auth_service::AuthService;
 
 /// Request guard：路由加上此參數即需要有效的 `Authorization: Bearer <token>`。
@@ -17,7 +18,14 @@ impl<'r> FromRequest<'r> for AuthUser {
         });
         match account {
             Some(account) => Outcome::Success(AuthUser(account)),
-            None => Outcome::Error((Status::Unauthorized, ())),
+            None => {
+                tracing::warn!(
+                    request_id = %request_id(req),
+                    path = %req.uri().path().as_str(),
+                    "authentication failed: missing or invalid bearer token"
+                );
+                Outcome::Error((Status::Unauthorized, ()))
+            }
         }
     }
 }

@@ -251,7 +251,7 @@ async fn failed_logins_are_recorded_with_reason() {
             ("failed", None, json!({ "reason": "invalid_account" })),
         ]
     );
-    // 沒有 X-Request-Id 時自動產生 UUID。
+    // 沒有 X-Request-Id 時自動產生 UUID，且回應標頭與 activity log 使用同一值。
     let res = client
         .post("/api/login")
         .header(ContentType::JSON)
@@ -259,9 +259,38 @@ async fn failed_logins_are_recorded_with_reason() {
         .dispatch()
         .await;
     assert_eq!(res.status(), Status::Unauthorized);
+    let header_req_id = res.headers().get_one("X-Request-Id").unwrap().to_owned();
     let last = logs(&pool).await.pop().unwrap();
     assert!(uuid::Uuid::parse_str(last.request_id.as_deref().unwrap()).is_ok());
+    assert_eq!(last.request_id.as_deref(), Some(header_req_id.as_str()));
     assert_eq!(last.ip_address, None);
+}
+
+#[rocket::async_test]
+async fn request_id_header_is_preserved_or_regenerated_when_invalid() {
+    let (client, _) = client().await;
+
+    let res = client
+        .get("/api/me")
+        .header(Header::new("X-Request-Id", "upstream-trace-123"))
+        .dispatch()
+        .await;
+    assert_eq!(res.status(), Status::Unauthorized);
+    assert_eq!(
+        res.headers().get_one("X-Request-Id"),
+        Some("upstream-trace-123")
+    );
+
+    // 含有非法空白字元的 X-Request-Id 會被捨棄並重新產生 UUID。
+    let res = client
+        .get("/api/me")
+        .header(Header::new("X-Request-Id", "bad id"))
+        .dispatch()
+        .await;
+    assert_eq!(res.status(), Status::Unauthorized);
+    let generated = res.headers().get_one("X-Request-Id").unwrap();
+    assert_ne!(generated, "bad id");
+    assert!(uuid::Uuid::parse_str(generated).is_ok());
 }
 
 #[rocket::async_test]

@@ -2,6 +2,7 @@ use rocket::http::Status;
 use rocket::serde::json::Json;
 use rocket::{Catcher, Request};
 
+use super::client_info::request_id;
 use crate::services::auth_service::AuthError;
 use crate::views::error_view::ErrorView;
 
@@ -15,7 +16,7 @@ pub fn from_auth_error(e: AuthError) -> ApiError {
         AuthError::InvalidCredentials => (Status::Unauthorized, "Unauthorized"),
         AuthError::Internal(detail) => {
             // 詳細原因只寫入 log，不回傳給用戶端。
-            error!("internal error: {detail}");
+            tracing::error!(error = %detail, "internal server error");
             (Status::InternalServerError, "Internal Server Error")
         }
     };
@@ -23,7 +24,15 @@ pub fn from_auth_error(e: AuthError) -> ApiError {
 }
 
 #[catch(default)]
-fn default_catcher(status: Status, _req: &Request<'_>) -> Json<ErrorView> {
+fn default_catcher(status: Status, req: &Request<'_>) -> Json<ErrorView> {
+    if status.code >= 500 {
+        tracing::error!(
+            request_id = %request_id(req),
+            status = status.code,
+            path = %req.uri().path().as_str(),
+            "unhandled server error"
+        );
+    }
     Json(ErrorView::new(status.reason_lossy()))
 }
 

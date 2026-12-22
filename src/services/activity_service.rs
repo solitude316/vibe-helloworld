@@ -77,9 +77,11 @@ impl ActivityService {
             metadata: activity.metadata,
         };
         if let Err(e) = activity_log::insert(&self.db, log).await {
-            error!(
-                "failed to record activity {} (request {}): {e}",
-                activity.action, client.request_id
+            tracing::error!(
+                action = activity.action,
+                request_id = %client.request_id,
+                error = %e,
+                "failed to record activity"
             );
         }
     }
@@ -95,8 +97,11 @@ impl ActivityService {
             let mut interval = tokio::time::interval(Duration::from_secs(24 * 60 * 60));
             loop {
                 interval.tick().await;
-                if let Err(e) = service.ensure_partitions().await {
-                    error!("failed to create user_activity_logs partitions: {e}");
+                match service.ensure_partitions().await {
+                    Ok(()) => tracing::debug!("user_activity_logs partitions ensured"),
+                    Err(e) => {
+                        tracing::error!(error = %e, "failed to create user_activity_logs partitions")
+                    }
                 }
             }
         });

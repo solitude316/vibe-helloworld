@@ -49,11 +49,17 @@ impl AuthService {
     /// 建立帳號並回傳帳號名稱。
     pub async fn register(&self, account: String, password: String) -> Result<String, AuthError> {
         if !valid_account(&account) {
+            tracing::warn!(reason = "invalid_account", "registration rejected");
             return Err(AuthError::InvalidInput(
                 "username must be 1-255 characters without whitespace",
             ));
         }
         if !(8..=128).contains(&password.chars().count()) {
+            tracing::warn!(
+                account = %account,
+                reason = "invalid_password_length",
+                "registration rejected"
+            );
             return Err(AuthError::InvalidInput("password must be 8-128 characters"));
         }
 
@@ -65,8 +71,14 @@ impl AuthService {
             .await
             .map_err(internal)?
         {
+            tracing::info!(account = %account, "user registered");
             Ok(account)
         } else {
+            tracing::warn!(
+                account = %account,
+                reason = "account_exists",
+                "registration rejected"
+            );
             Err(AuthError::AccountExists)
         }
     }
@@ -114,6 +126,12 @@ impl AuthService {
         );
         activity.user_id = user.as_ref().map(|u| u.id);
         if let Some(reason) = failure {
+            tracing::warn!(
+                reason = reason,
+                request_id = %client.request_id,
+                account = valid.then_some(account),
+                "user login failed"
+            );
             // 格式不合法的帳號（可能含 NUL 等字元）不寫入，以免紀錄寫入失敗。
             activity.metadata = Some(if valid {
                 json!({ "reason": reason, "account": account })
@@ -124,10 +142,18 @@ impl AuthService {
         self.activity.record(client, activity).await;
 
         match user {
-            Some(user) if failure.is_none() => Ok(IssuedToken {
-                token: self.tokens.issue(&user.account).map_err(internal)?,
-                expires_in: token::TTL_SECS,
-            }),
+            Some(user) if failure.is_none() => {
+                let issued = IssuedToken {
+                    token: self.tokens.issue(&user.account).map_err(internal)?,
+                    expires_in: token::TTL_SECS,
+                };
+                tracing::info!(
+                    user_id = %user.id,
+                    request_id = %client.request_id,
+                    "user logged in"
+                );
+                Ok(issued)
+            }
             _ => Err(AuthError::InvalidCredentials),
         }
     }

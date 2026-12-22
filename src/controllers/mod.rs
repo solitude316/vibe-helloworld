@@ -4,3 +4,4 @@ pub mod auth_controller;
 mod auth_guard;
 mod client_info;
 pub mod error_controller;
+pub mod request_logger;
