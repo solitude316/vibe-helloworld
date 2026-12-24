@@ -117,9 +117,11 @@ mod tests {
 
     #[test]
     fn builds_default_and_custom_env_filters() {
+        let expected_default = EnvFilter::new(DEFAULT_LOG_FILTER).to_string();
+
         let (default_filter, err) = build_env_filter(None);
         assert!(err.is_none());
-        assert_eq!(default_filter.to_string(), DEFAULT_LOG_FILTER);
+        assert_eq!(default_filter.to_string(), expected_default);
 
         let (custom, err) = build_env_filter(Some("hello=debug,sqlx::query=debug"));
         assert!(err.is_none());
@@ -127,6 +129,6 @@ mod tests {
 
         let (fallback, err) = build_env_filter(Some("hello=not_a_level"));
         assert!(err.is_some());
-        assert_eq!(fallback.to_string(), DEFAULT_LOG_FILTER);
+        assert_eq!(fallback.to_string(), expected_default);
     }
 }

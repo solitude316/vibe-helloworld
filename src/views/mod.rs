@@ -2,3 +2,4 @@
 
 pub mod auth_view;
 pub mod error_view;
+pub mod rbac_view;

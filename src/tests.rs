@@ -323,3 +323,373 @@ async fn ensure_partitions_is_idempotent() {
     assert_eq!(partitions.len(), 5, "{partitions:?}");
     assert_eq!(partitions.last().unwrap(), "user_activity_logs_default");
 }
+
+async fn login_token(client: &Client, username: &str, password: &str) -> String {
+    let (status, body) = post(client, "login", username, password).await;
+    assert_eq!(status, Status::Ok);
+    body["access_token"].as_str().unwrap().to_owned()
+}
+
+async fn grant_role_by_code(pool: &PgPool, account: &str, role_code: &str) {
+    sqlx::query(
+        "INSERT INTO user_roles (user_id, role_id)
+         SELECT u.id, r.id FROM users u, roles r
+         WHERE u.account = $1 AND r.code = $2",
+    )
+    .bind(account)
+    .bind(role_code)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[rocket::async_test]
+async fn new_user_has_no_roles_and_is_forbidden_from_rbac_endpoints() {
+    let (client, pool) = client().await;
+    post(&client, "register", "alice", "correct-password").await;
+    let token = login_token(&client, "alice", "correct-password").await;
+
+    let res = client
+        .get("/api/me")
+        .header(Header::new("Authorization", format!("Bearer {token}")))
+        .dispatch()
+        .await;
+    assert_eq!(res.status(), Status::Ok);
+    let me: Value = res.into_json().await.unwrap();
+    assert_eq!(me["id"], user_id(&pool, "alice").await.to_string());
+    assert_eq!(me["username"], "alice");
+    assert_eq!(me["roles"], json!([]));
+    assert_eq!(me["permissions"], json!([]));
+
+    // 未登入回 401，已登入但缺少權限回 403。
+    assert_eq!(
+        client.get("/api/roles").dispatch().await.status(),
+        Status::Unauthorized
+    );
+    let res = client
+        .get("/api/roles")
+        .header(Header::new("Authorization", format!("Bearer {token}")))
+        .dispatch()
+        .await;
+    assert_eq!(res.status(), Status::Forbidden);
+}
+
+#[rocket::async_test]
+async fn admin_can_manage_roles_permissions_and_system_roles_are_protected() {
+    let (client, pool) = client().await;
+    post(&client, "register", "root", "correct-password").await;
+    grant_role_by_code(&pool, "root", "admin").await;
+    let admin_token = login_token(&client, "root", "correct-password").await;
+    let auth_header = || Header::new("Authorization", format!("Bearer {admin_token}"));
+
+    // /api/me 反映內嵌於 JWE 的系統角色與預設權限。
+    let me: Value = client
+        .get("/api/me")
+        .header(auth_header())
+        .dispatch()
+        .await
+        .into_json()
+        .await
+        .unwrap();
+    assert_eq!(me["roles"], json!(["admin"]));
+    assert_eq!(
+        me["permissions"],
+        json!([
+            "permissions:read",
+            "permissions:write",
+            "roles:read",
+            "roles:write",
+            "user_roles:read",
+            "user_roles:write"
+        ])
+    );
+
+    // 預設系統角色存在且不可刪除或修改 code。
+    let roles_res = client.get("/api/roles").header(auth_header()).dispatch().await;
+    assert_eq!(roles_res.status(), Status::Ok);
+    let roles: Vec<Value> = roles_res.into_json().await.unwrap();
+    let admin_role = roles.iter().find(|r| r["code"] == "admin").unwrap();
+    let admin_role_id = admin_role["id"].as_str().unwrap();
+    assert_eq!(admin_role["is_system"], true);
+    assert!(roles.iter().any(|r| r["code"] == "user" && r["is_system"] == true));
+
+    assert_eq!(
+        client
+            .delete(format!("/api/roles/{admin_role_id}"))
+            .header(auth_header())
+            .dispatch()
+            .await
+            .status(),
+        Status::Conflict
+    );
+    assert_eq!(
+        client
+            .put(format!("/api/roles/{admin_role_id}"))
+            .header(auth_header())
+            .header(ContentType::JSON)
+            .body(json!({ "code": "renamed", "name": "Renamed" }).to_string())
+            .dispatch()
+            .await
+            .status(),
+        Status::Conflict
+    );
+    // 系統角色允許更新名稱與說明（不變更 code）。
+    let res = client
+        .put(format!("/api/roles/{admin_role_id}"))
+        .header(auth_header())
+        .header(ContentType::JSON)
+        .body(json!({ "name": "超級管理員", "description": "系統最高權限" }).to_string())
+        .dispatch()
+        .await;
+    assert_eq!(res.status(), Status::Ok);
+    assert_eq!(res.into_json::<Value>().await.unwrap()["name"], "超級管理員");
+
+    // 建立自訂角色與重複 code 檢查。
+    let res = client
+        .post("/api/roles")
+        .header(auth_header())
+        .header(ContentType::JSON)
+        .body(json!({ "code": "editor", "name": "編輯者", "description": "內容編輯" }).to_string())
+        .dispatch()
+        .await;
+    assert_eq!(res.status(), Status::Created);
+    let editor: Value = res.into_json().await.unwrap();
+    let editor_id = editor["id"].as_str().unwrap();
+    assert_eq!(editor["is_system"], false);
+
+    assert_eq!(
+        client
+            .post("/api/roles")
+            .header(auth_header())
+            .header(ContentType::JSON)
+            .body(json!({ "code": "editor", "name": "重複" }).to_string())
+            .dispatch()
+            .await
+            .status(),
+        Status::Conflict
+    );
+
+    // 建立自訂權限並依 resource 篩選。
+    let res = client
+        .post("/api/permissions")
+        .header(auth_header())
+        .header(ContentType::JSON)
+        .body(
+            json!({
+                "code": "articles:publish",
+                "name": "發布文章",
+                "resource": "articles",
+                "description": "允許公開文章"
+            })
+            .to_string(),
+        )
+        .dispatch()
+        .await;
+    assert_eq!(res.status(), Status::Created);
+    let perm: Value = res.into_json().await.unwrap();
+    let perm_id = perm["id"].as_str().unwrap();
+
+    let filtered: Vec<Value> = client
+        .get("/api/permissions?resource=articles")
+        .header(auth_header())
+        .dispatch()
+        .await
+        .into_json()
+        .await
+        .unwrap();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0]["code"], "articles:publish");
+
+    // 設定角色權限並查回詳情。
+    let res = client
+        .put(format!("/api/roles/{editor_id}/permissions"))
+        .header(auth_header())
+        .header(ContentType::JSON)
+        .body(json!({ "permission_ids": [perm_id, perm_id] }).to_string())
+        .dispatch()
+        .await;
+    assert_eq!(res.status(), Status::Ok);
+    let detail: Value = res.into_json().await.unwrap();
+    assert_eq!(detail["permissions"].as_array().unwrap().len(), 1);
+    assert_eq!(detail["permissions"][0]["code"], "articles:publish");
+
+    // 刪除自訂權限與自訂角色。
+    assert_eq!(
+        client
+            .delete(format!("/api/permissions/{perm_id}"))
+            .header(auth_header())
+            .dispatch()
+            .await
+            .status(),
+        Status::NoContent
+    );
+    assert_eq!(
+        client
+            .delete(format!("/api/roles/{editor_id}"))
+            .header(auth_header())
+            .dispatch()
+            .await
+            .status(),
+        Status::NoContent
+    );
+    assert_eq!(
+        client
+            .get(format!("/api/roles/{editor_id}"))
+            .header(auth_header())
+            .dispatch()
+            .await
+            .status(),
+        Status::NotFound
+    );
+}
+
+#[rocket::async_test]
+async fn user_role_assignment_records_assigned_by_activity_logs_and_updates_next_token() {
+    let (client, pool) = client().await;
+    post(&client, "register", "root", "correct-password").await;
+    post(&client, "register", "bob", "correct-password").await;
+    grant_role_by_code(&pool, "root", "admin").await;
+
+    let root_id = user_id(&pool, "root").await;
+    let bob_id = user_id(&pool, "bob").await;
+    let admin_token = login_token(&client, "root", "correct-password").await;
+    let auth_header = || Header::new("Authorization", format!("Bearer {admin_token}"));
+
+    // 建立僅有 roles:read 權限的 auditor 角色。
+    let roles_read_id: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM permissions WHERE code = 'roles:read'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let auditor: Value = client
+        .post("/api/roles")
+        .header(auth_header())
+        .header(ContentType::JSON)
+        .body(json!({ "code": "auditor", "name": "稽核員" }).to_string())
+        .dispatch()
+        .await
+        .into_json()
+        .await
+        .unwrap();
+    let auditor_id = auditor["id"].as_str().unwrap();
+    assert_eq!(
+        client
+            .put(format!("/api/roles/{auditor_id}/permissions"))
+            .header(auth_header())
+            .header(ContentType::JSON)
+            .body(json!({ "permission_ids": [roles_read_id.to_string()] }).to_string())
+            .dispatch()
+            .await
+            .status(),
+        Status::Ok
+    );
+
+    // 指派 auditor 角色給 bob，驗證 assigned_by 與重複指派回 409。
+    let res = client
+        .post(format!("/api/users/{bob_id}/roles"))
+        .header(auth_header())
+        .header(ContentType::JSON)
+        .body(json!({ "role_id": auditor_id }).to_string())
+        .dispatch()
+        .await;
+    assert_eq!(res.status(), Status::Created);
+    let assigned: Value = res.into_json().await.unwrap();
+    assert_eq!(assigned["roles"][0]["code"], "auditor");
+    assert_eq!(assigned["roles"][0]["assigned_by"], root_id.to_string());
+    assert_eq!(assigned["permissions"][0]["code"], "roles:read");
+
+    assert_eq!(
+        client
+            .post(format!("/api/users/{bob_id}/roles"))
+            .header(auth_header())
+            .header(ContentType::JSON)
+            .body(json!({ "role_id": auditor_id }).to_string())
+            .dispatch()
+            .await
+            .status(),
+        Status::Conflict
+    );
+
+    // bob 登入後 JWE 內嵌 auditor 與 roles:read：可讀角色但不可寫角色。
+    let bob_token = login_token(&client, "bob", "correct-password").await;
+    assert_eq!(
+        client
+            .get("/api/roles")
+            .header(Header::new("Authorization", format!("Bearer {bob_token}")))
+            .dispatch()
+            .await
+            .status(),
+        Status::Ok
+    );
+    assert_eq!(
+        client
+            .post("/api/roles")
+            .header(Header::new("Authorization", format!("Bearer {bob_token}")))
+            .header(ContentType::JSON)
+            .body(json!({ "code": "nope", "name": "Nope" }).to_string())
+            .dispatch()
+            .await
+            .status(),
+        Status::Forbidden
+    );
+
+    // 移除角色並驗證舊 token 仍有效、重新登入後失去權限。
+    assert_eq!(
+        client
+            .delete(format!("/api/users/{bob_id}/roles/{auditor_id}"))
+            .header(auth_header())
+            .dispatch()
+            .await
+            .status(),
+        Status::NoContent
+    );
+    assert_eq!(
+        client
+            .get("/api/roles")
+            .header(Header::new("Authorization", format!("Bearer {bob_token}")))
+            .dispatch()
+            .await
+            .status(),
+        Status::Ok
+    );
+
+    let bob_new_token = login_token(&client, "bob", "correct-password").await;
+    assert_eq!(
+        client
+            .get("/api/roles")
+            .header(Header::new("Authorization", format!("Bearer {bob_new_token}")))
+            .dispatch()
+            .await
+            .status(),
+        Status::Forbidden
+    );
+
+    // 確認 user_activity_logs 完整記錄 assign 與 revoke。
+    let actions: Vec<(Option<uuid::Uuid>, String, Option<String>, Option<String>)> =
+        sqlx::query_as(
+            "SELECT user_id, action, target_type, target_id
+             FROM user_activity_logs
+             WHERE action IN ('user_role.assign', 'user_role.revoke')
+             ORDER BY id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        actions,
+        vec![
+            (
+                Some(root_id),
+                "user_role.assign".to_owned(),
+                Some("user".to_owned()),
+                Some(bob_id.to_string()),
+            ),
+            (
+                Some(root_id),
+                "user_role.revoke".to_owned(),
+                Some("user".to_owned()),
+                Some(bob_id.to_string()),
+            ),
+        ]
+    );
+}

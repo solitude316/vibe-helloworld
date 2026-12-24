@@ -7,7 +7,7 @@ use super::auth_guard::AuthUser;
 use super::error_controller::{from_auth_error, ApiError};
 use crate::services::activity_service::ClientInfo;
 use crate::services::auth_service::AuthService;
-use crate::views::auth_view::{TokenView, UserView};
+use crate::views::auth_view::{MeView, TokenView, UserView};
 
 #[derive(Deserialize)]
 #[serde(crate = "rocket::serde")]
@@ -44,8 +44,13 @@ async fn login(
 }
 
 #[get("/me")]
-fn me(user: AuthUser) -> Json<UserView> {
-    Json(UserView { username: user.0 })
+fn me(user: AuthUser) -> Json<MeView> {
+    Json(MeView {
+        id: user.user_id.to_string(),
+        username: user.account,
+        roles: user.roles,
+        permissions: user.permissions,
+    })
 }
 
 pub fn routes() -> Vec<Route> {

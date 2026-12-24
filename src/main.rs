@@ -9,11 +9,12 @@ mod services;
 mod tests;
 mod views;
 
-use controllers::{auth_controller, error_controller, request_logger};
+use controllers::{auth_controller, error_controller, rbac_controller, request_logger};
 use rocket::{Build, Rocket};
 use sea_orm::{DatabaseConnection, SqlxPostgresConnector};
 use services::activity_service::ActivityService;
 use services::auth_service::AuthService;
+use services::rbac_service::RbacService;
 use services::token;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
@@ -66,9 +67,11 @@ fn configure(rocket: Rocket<Build>, pool: PgPool) -> Rocket<Build> {
     let activity = ActivityService::new(db.clone());
     rocket
         .attach(request_logger::RequestLogger)
-        .manage(AuthService::new(db, &key, activity.clone()))
+        .manage(AuthService::new(db.clone(), &key, activity.clone()))
+        .manage(RbacService::new(db, activity.clone()))
         .manage(activity)
         .mount("/api", auth_controller::routes())
+        .mount("/api", rbac_controller::routes())
         .register("/", error_controller::catchers())
 }
 

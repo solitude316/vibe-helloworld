@@ -10,6 +10,15 @@ pub struct UserView {
 
 #[derive(Serialize)]
 #[serde(crate = "rocket::serde")]
+pub struct MeView {
+    pub id: String,
+    pub username: String,
+    pub roles: Vec<String>,
+    pub permissions: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(crate = "rocket::serde")]
 pub struct TokenView {
     access_token: String,
     token_type: &'static str,

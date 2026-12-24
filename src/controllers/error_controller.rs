@@ -4,6 +4,7 @@ use rocket::{Catcher, Request};
 
 use super::client_info::request_id;
 use crate::services::auth_service::AuthError;
+use crate::services::rbac_service::RbacError;
 use crate::views::error_view::ErrorView;
 
 pub type ApiError = (Status, Json<ErrorView>);
@@ -16,6 +17,22 @@ pub fn from_auth_error(e: AuthError) -> ApiError {
         AuthError::InvalidCredentials => (Status::Unauthorized, "Unauthorized"),
         AuthError::Internal(detail) => {
             // 詳細原因只寫入 log，不回傳給用戶端。
+            tracing::error!(error = %detail, "internal server error");
+            (Status::InternalServerError, "Internal Server Error")
+        }
+    };
+    (status, Json(ErrorView::new(message)))
+}
+
+/// 將 RBAC Service 的錯誤對應到 HTTP 狀態碼。
+pub fn from_rbac_error(e: RbacError) -> ApiError {
+    let (status, message) = match e {
+        RbacError::InvalidInput(message) => (Status::UnprocessableEntity, message),
+        RbacError::NotFound(message) => (Status::NotFound, message),
+        RbacError::AlreadyExists(message) | RbacError::SystemRoleProtected(message) => {
+            (Status::Conflict, message)
+        }
+        RbacError::Internal(detail) => {
             tracing::error!(error = %detail, "internal server error");
             (Status::InternalServerError, "Internal Server Error")
         }

@@ -6,8 +6,8 @@ use sea_orm::DatabaseConnection;
 
 use super::activity_service::{Activity, ActivityService, ActivityStatus, ClientInfo};
 use super::password;
-use super::token::{self, TokenCipher};
-use crate::models::user;
+use super::token::{self, TokenCipher, TokenClaims};
+use crate::models::{user, user_role};
 
 pub enum AuthError {
     InvalidInput(&'static str),
@@ -143,12 +143,23 @@ impl AuthService {
 
         match user {
             Some(user) if failure.is_none() => {
+                let (roles, permissions) = user_role::find_codes_by_user_id(&self.db, user.id)
+                    .await
+                    .map_err(internal)?;
+                let claims = TokenClaims {
+                    user_id: user.id,
+                    account: user.account.clone(),
+                    roles,
+                    permissions,
+                };
                 let issued = IssuedToken {
-                    token: self.tokens.issue(&user.account).map_err(internal)?,
+                    token: self.tokens.issue(&claims).map_err(internal)?,
                     expires_in: token::TTL_SECS,
                 };
                 tracing::info!(
                     user_id = %user.id,
+                    role_count = claims.roles.len(),
+                    permission_count = claims.permissions.len(),
                     request_id = %client.request_id,
                     "user logged in"
                 );
@@ -158,8 +169,8 @@ impl AuthService {
         }
     }
 
-    /// 驗證 token 並回傳帳號。
-    pub fn authenticate(&self, token: &str) -> Option<String> {
+    /// 驗證 token 並回傳內嵌的使用者身份、角色與權限。
+    pub fn authenticate(&self, token: &str) -> Option<TokenClaims> {
         self.tokens.verify(token)
     }
 }

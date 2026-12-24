@@ -28,6 +28,13 @@ impl Model {
     }
 }
 
+pub async fn find_by_id(
+    db: &DatabaseConnection,
+    id: Uuid,
+) -> Result<Option<Model>, DbErr> {
+    Entity::find_by_id(id).one(db).await
+}
+
 pub async fn find_by_account(
     db: &DatabaseConnection,
     account: &str,

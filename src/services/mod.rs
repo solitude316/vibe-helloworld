@@ -3,4 +3,5 @@
 pub mod activity_service;
 pub mod auth_service;
 mod password;
+pub mod rbac_service;
 pub mod token;
